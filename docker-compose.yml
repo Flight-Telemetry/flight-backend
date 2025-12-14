@@ -1,0 +1,156 @@
+services:
+    app:
+        build:
+            context: .
+            dockerfile: Dockerfile
+        container_name: ${APP_NAME:-flight}-app
+        restart: unless-stopped
+        extra_hosts:
+            - 'host.docker.internal:host-gateway'
+        ports:
+            - '${APP_PORT:-8001}:80'
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - flight-network
+        depends_on:
+            redis:
+                condition: service_healthy
+        environment:
+            - APP_ENV=${APP_ENV:-local}
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+        command: >
+            sh -c "
+            if [ ! -d vendor ] || [ -z \"$(ls -A vendor 2>/dev/null)\" ]; then
+                composer install --no-scripts --no-interaction;
+            fi &&
+            if ! grep -q 'APP_KEY=base64:' .env 2>/dev/null; then
+                php artisan key:generate --no-interaction --force;
+            fi &&
+            if ! grep -q 'REVERB_APP_ID=' .env 2>/dev/null; then
+                php artisan reverb:install --no-interaction 2>/dev/null || (
+                    REVERB_APP_ID=\$(php -r 'echo bin2hex(random_bytes(16));') &&
+                    REVERB_APP_KEY=\$(php -r 'echo bin2hex(random_bytes(16));') &&
+                    REVERB_APP_SECRET=\$(php -r 'echo bin2hex(random_bytes(32));') &&
+                    if ! grep -q 'REVERB_APP_ID=' .env; then
+                        echo '' >> .env &&
+                        echo 'REVERB_APP_ID='\${REVERB_APP_ID} >> .env &&
+                        echo 'REVERB_APP_KEY='\${REVERB_APP_KEY} >> .env &&
+                        echo 'REVERB_APP_SECRET='\${REVERB_APP_SECRET} >> .env &&
+                        echo 'BROADCAST_CONNECTION=reverb' >> .env;
+                    fi
+                );
+            fi &&
+            php artisan config:clear &&
+            php artisan config:cache &&
+            php -S 0.0.0.0:80 -t public
+            "
+        healthcheck:
+            test: ["CMD", "php", "-r", "echo 'OK';"]
+            interval: 10s
+            timeout: 5s
+            retries: 3
+            start_period: 30s
+
+    telemetry:
+        build:
+            context: .
+            dockerfile: Dockerfile
+        container_name: ${APP_NAME:-flight}-telemetry
+        restart: unless-stopped
+        extra_hosts:
+            - 'host.docker.internal:host-gateway'
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - flight-network
+        depends_on:
+            redis:
+                condition: service_healthy
+            app:
+                condition: service_healthy
+        working_dir: /var/www/html
+        command: >
+            sh -c "
+            php artisan config:clear &&
+            php artisan config:cache &&
+            php artisan telemetry:process
+            "
+        environment:
+            - APP_ENV=${APP_ENV:-local}
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REVERB_HOST=reverb
+            - REVERB_PORT=8080
+        healthcheck:
+            test: ["CMD", "php", "-r", "echo 'OK';"]
+            interval: 30s
+            timeout: 10s
+            retries: 3
+
+    reverb:
+        build:
+            context: .
+            dockerfile: Dockerfile
+        container_name: ${APP_NAME:-flight}-reverb
+        restart: unless-stopped
+        extra_hosts:
+            - 'host.docker.internal:host-gateway'
+        ports:
+            - '${REVERB_PORT:-8080}:8080'
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - flight-network
+        depends_on:
+            redis:
+                condition: service_healthy
+            app:
+                condition: service_healthy
+        working_dir: /var/www/html
+        command: >
+            sh -c "
+            while ! grep -q 'REVERB_APP_ID=' .env 2>/dev/null; do
+                sleep 1;
+            done &&
+            php artisan config:clear &&
+            php artisan config:cache &&
+            php artisan reverb:start --host=0.0.0.0 --port=8080
+            "
+        environment:
+            - APP_ENV=${APP_ENV:-local}
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REVERB_SERVER_HOST=0.0.0.0
+            - REVERB_SERVER_PORT=8080
+        healthcheck:
+            test: ["CMD", "php", "-r", "echo 'OK';"]
+            interval: 30s
+            timeout: 10s
+            retries: 3
+
+    redis:
+        image: redis:alpine
+        container_name: ${APP_NAME:-flight}-redis
+        ports:
+            - '${FORWARD_REDIS_PORT:-6380}:6379'
+        volumes:
+            - redis-data:/data
+        networks:
+            - flight-network
+        healthcheck:
+            test:
+                - CMD
+                - redis-cli
+                - ping
+            retries: 3
+            timeout: 5s
+
+networks:
+    flight-network:
+        driver: bridge
+
+volumes:
+    redis-data:
+        driver: local
